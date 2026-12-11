@@ -360,6 +360,9 @@ export class StreamableHTTPClientTransport implements Transport {
     private _serverRetryMs?: number; // Server-provided retry delay from SSE retry field
     private readonly _reconnectionScheduler?: ReconnectionScheduler;
     private _cancelReconnection?: () => void;
+    // Set once a GET SSE response has opened. A later 404 is a reconnect failure.
+    // The first 404, before any stream opened, means this server has no GET handler.
+    private _hasOpenedGetSse = false;
 
     onclose?: () => void;
     onerror?: (error: Error) => void;
@@ -663,7 +666,12 @@ export class StreamableHTTPClientTransport implements Transport {
 
                 // 405 indicates that the server does not offer an SSE stream at GET endpoint
                 // This is an expected case that should not trigger an error
-                if (response.status === 405) {
+                // 404 (no GET handler) and 406 (GET rejects the event-stream Accept)
+                // mean the same thing for this optional stream, and must not surface as a stream error.
+                // A 404 after a GET SSE stream has already opened is a reconnect failure and still errors.
+                const noOptionalSseStream =
+                    response.status === 405 || response.status === 406 || (response.status === 404 && !this._hasOpenedGetSse);
+                if (noOptionalSseStream) {
                     // A 405 on the standalone-GET path is benign (the caller
                     // never had a per-request stream). On the POST→GET resume
                     // path it is a TERMINAL non-resumable outcome for a
@@ -683,6 +691,7 @@ export class StreamableHTTPClientTransport implements Transport {
                 });
             }
 
+            this._hasOpenedGetSse = true;
             this._handleSseStream(response.body, options, true);
         } catch (error) {
             if (!isIntentionalAbort()) {
@@ -970,6 +979,7 @@ export class StreamableHTTPClientTransport implements Transport {
         } finally {
             this._cancelReconnection = undefined;
             this._abortController?.abort();
+            this._hasOpenedGetSse = false;
             this.onclose?.();
         }
     }

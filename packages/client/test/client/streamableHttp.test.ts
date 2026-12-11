@@ -430,6 +430,86 @@ describe('StreamableHTTPClientTransport', () => {
         expect(globalThis.fetch).toHaveBeenCalledTimes(2);
     });
 
+    it('treats optional GET SSE 404 and 406 like GET 405', async () => {
+        const cases = [
+            { status: 405, statusText: 'Method Not Allowed' },
+            { status: 404, statusText: 'Not Found' },
+            { status: 406, statusText: 'Not Acceptable' }
+        ] as const;
+
+        for (const { status, statusText } of cases) {
+            const errors: string[] = [];
+            let sawGet = false;
+            const fetchImpl = async (_url: string | URL | Request, init?: RequestInit) => {
+                if (init?.method === 'GET') {
+                    sawGet = true;
+                    return new Response('no', { status, statusText });
+                }
+                return new Response(null, { status: 202 });
+            };
+            const local = new StreamableHTTPClientTransport(new URL('http://127.0.0.1:9/mcp'), { fetch: fetchImpl });
+            local.onerror = error => {
+                errors.push(error.message);
+            };
+            try {
+                await local.start();
+                await local.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+                await vi.waitFor(() => {
+                    expect(sawGet).toBe(true);
+                });
+                await new Promise(resolve => setTimeout(resolve, 50));
+                expect(errors).toEqual([]);
+            } finally {
+                await local.close();
+            }
+        }
+    });
+
+    it('still reports GET 404 after a GET SSE stream has opened', async () => {
+        const errors: string[] = [];
+        let getCount = 0;
+        const fetchImpl = async (_url: string | URL | Request, init?: RequestInit) => {
+            if (init?.method === 'GET') {
+                getCount += 1;
+                if (getCount === 1) {
+                    return new Response(
+                        new ReadableStream<Uint8Array>({
+                            start(controller) {
+                                controller.error(new Error('connection reset'));
+                            }
+                        }),
+                        { status: 200, headers: { 'content-type': 'text/event-stream' } }
+                    );
+                }
+                return new Response('Not Found', { status: 404, statusText: 'Not Found' });
+            }
+            return new Response(null, { status: 202 });
+        };
+        const local = new StreamableHTTPClientTransport(new URL('http://127.0.0.1:9/mcp'), {
+            fetch: fetchImpl,
+            reconnectionOptions: {
+                initialReconnectionDelay: 10,
+                maxReconnectionDelay: 10,
+                reconnectionDelayGrowFactor: 1,
+                maxRetries: 1
+            }
+        });
+        local.onerror = error => {
+            errors.push(error.message);
+        };
+        try {
+            await local.start();
+            await local.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+            await vi.waitFor(() => {
+                expect(errors.some(message => message.startsWith('Failed to reconnect SSE stream:'))).toBe(true);
+            });
+            expect(errors.some(message => message.includes('Failed to open SSE stream: Not Found'))).toBe(true);
+            expect(getCount).toBe(2);
+        } finally {
+            await local.close();
+        }
+    });
+
     it('should handle successful initial GET connection for SSE', async () => {
         // Set up readable stream for SSE events
         const encoder = new TextEncoder();
